@@ -116,7 +116,7 @@ func (b *planner) chooseDash(m mouse, enemies []mouse, dist map[point]int, team 
 		}
 		damage := hitDamage(m.Facing, enemy.Facing)
 		lethal := previous+damage >= enemy.HP
-		if !lethal && (m.Pocket.Coins > 0 || m.ImmunityTurns > 0) {
+		if !lethal && (b.strategy == deliveryStrategy || m.Pocket.Coins > 0 || m.ImmunityTurns > 0) {
 			continue
 		}
 		boost := steps > dashRange(m)

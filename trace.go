@@ -88,6 +88,11 @@ func restoreRecordedTurn(b *planner, row turnTrace) {
 	for _, event := range row.ServerEvents {
 		b.rememberServerEvent(event)
 	}
+	for _, event := range row.Events {
+		if event.Kind == "evacuated" {
+			b.evacObserved = true
+		}
+	}
 }
 
 // Arena reports survivors before evacuation in Moves. Missing mice without

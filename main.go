@@ -319,6 +319,11 @@ func main() {
 			}
 			if previous.RoundID != "" {
 				entry.Events = cargoTransitions(previous, a, b.exits)
+				for _, event := range entry.Events {
+					if event.Kind == "evacuated" {
+						b.evacObserved = true
+					}
+				}
 			}
 			previous = a
 			logTurn(info, a, &b)

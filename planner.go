@@ -87,6 +87,7 @@ type planner struct {
 	intents             map[string]mouseIntent
 	loadedWithoutRoute  int
 	scout               string
+	evacObserved        bool
 	round               string
 	lastTurn            int
 	lastPaths           map[string][]point
@@ -241,6 +242,7 @@ func (b *planner) plan(a arena) command {
 		reserved: make(map[point]bool), goals: make(map[point]bool), unsafeEnd: make(map[point]bool),
 		loot: loot, traffic: make(map[point]int), plannedHits: make(map[string]int),
 		opening: make(map[point]bool), blockedCells: make(map[point]bool),
+		firstExitClaimed: b.evacObserved,
 	}
 	for edge, block := range b.collisions {
 		if block.enemy {
@@ -353,6 +355,9 @@ func (b *planner) plan(a arena) command {
 				team.traffic[p]++
 			}
 			team.reserved[walked[len(walked)-1]] = true
+			if b.exits[walked[len(walked)-1]] {
+				team.firstExitClaimed = true
+			}
 			for _, stop := range stops {
 				if !b.exits[stop] {
 					team.goals[stop] = true
@@ -440,6 +445,7 @@ type turnPlan struct {
 	scout                      string
 	frontiers                  []point
 	carriersNeedPassage        bool
+	firstExitClaimed           bool
 }
 
 func (b *planner) chooseAction(a arena, m mouse, team turnPlan, threats dashThreats) (action, []point) {
@@ -544,8 +550,13 @@ func (b *planner) chooseAction(a arena, m mouse, team turnPlan, threats dashThre
 			if value == cheeseValue && vulnerable && m.Pocket.Cheese == 0 {
 				value += 30
 			}
+			if b.strategy == deliveryStrategy && m.Pocket.Coins > 0 && !hasExitRoute &&
+				(team.loot[q] == coinValue || team.loot[q] == bagValue) {
+				value, coins = 0, 0
+			}
 			remaining, canExit := forecast.openExit[q]
-			if canExit && steps <= m.Speed && (m.Pocket.Coins > 0 || turnsLeft <= 2 && remaining == 0) {
+			earlyEmptyExit := b.strategy == deliveryStrategy && !team.firstExitClaimed && remaining == 0
+			if canExit && steps <= m.Speed && (m.Pocket.Coins > 0 || (turnsLeft <= 2 || earlyEmptyExit) && remaining == 0) {
 				eta, reachable := forecast.exitFrom(q, m.Speed, 1)
 				turns := 1 + eta.turns
 				if reachable && turns <= turnsLeft && (!needsHeal || turns == 1) {
@@ -619,7 +630,7 @@ func (b *planner) chooseAction(a arena, m mouse, team turnPlan, threats dashThre
 		return act, nil
 	}
 	if bank.turns == 0 && team.loot[best] != coinValue && !needsHeal &&
-		(!improved || m.Pocket.Coins == 0 && len(b.exits) > 0 && team.loot[best] != bagValue) {
+		(!improved || m.Pocket.Coins == 0 && team.loot[best] != bagValue && team.loot[best] != cheeseValue) {
 		if dash, stop := b.chooseDash(m, a.Enemy, dist, team); dash.Target != "" {
 			dash.Path = append(route(parent, m.Position, stop), dash.Path...)
 			b.intents[m.ID] = mouseIntent{Kind: "dash", Target: &stop}

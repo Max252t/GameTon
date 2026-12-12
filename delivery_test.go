@@ -269,3 +269,18 @@ func TestCarrierReplansAfterAcceptedMoveCollides(t *testing.T) {
 		t.Fatal("expected to reuse the corridor once clear", path)
 	}
 }
+
+func TestFirstPointAllowsSafeEmptyExitWhileCarriersSearch(t *testing.T) {
+	m := mouse{ID: "scout", Position: point{11, 0}, Speed: 8, HP: 100}
+	a := testCorridor(21, 10, m)
+	b := planner{strategy: deliveryStrategy}
+	if path := b.plan(a).Mice[0].Path; !slices.Equal(path, []point{{10, 0}}) {
+		t.Fatal("wanted a safe first point for the team", path)
+	}
+	a.TurnNo++
+	a.Coins = []point{{15, 0}}
+	b.evacObserved = true
+	if path := b.plan(a).Mice[0].Path; len(path) == 0 || path[len(path)-1] != (point{15, 0}) {
+		t.Fatal("after first delivery, empty mice should keep collecting", path)
+	}
+}
