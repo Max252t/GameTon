@@ -259,7 +259,8 @@ func TestCarrierReplansAfterAcceptedMoveCollides(t *testing.T) {
 	}
 	a.TurnNo++
 	a.Moves = []moveResult{{MouseID: carrier.ID, Action: "move", Position: carrier.Position, Reason: "collision", Alive: true}}
-	if path := b.plan(a).Mice[0].Path; len(path) != 6 || path[0] != (point{0, 0}) || path[5] != (point{4, 1}) {
+	if path := b.plan(a).Mice[0].Path; len(path) != 6 || path[0] != (point{0, 0}) || path[5] != (point{4, 1}) ||
+		slices.Contains(path, point{1, 1}) {
 		t.Fatal("expected to evacuate via the detour after collision", path)
 	}
 	a.TurnNo++

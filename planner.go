@@ -109,6 +109,7 @@ type observedCoins struct{ count, turn int }
 type collisionBlock struct {
 	until    int
 	occupied bool
+	enemy    bool
 }
 
 func (b *planner) plan(a arena) command {
@@ -126,14 +127,17 @@ func (b *planner) plan(a arena) command {
 		}
 	}
 	positions := make(map[point]bool, len(a.Mice)+len(a.Enemy))
+	enemies := make(map[point]bool, len(a.Enemy))
 	for _, m := range a.Mice {
 		positions[m.Position] = true
 	}
 	for _, m := range a.Enemy {
 		positions[m.Position] = true
+		enemies[m.Position] = true
 	}
 	for edge, block := range b.collisions {
-		if block.occupied && !positions[edge[1]] || !block.occupied && block.until <= a.TurnNo {
+		if block.occupied && !positions[edge[1]] || !block.occupied && block.until <= a.TurnNo ||
+			block.enemy && !enemies[edge[1]] {
 			delete(b.collisions, edge)
 		}
 	}
@@ -173,7 +177,9 @@ func (b *planner) plan(a arena) command {
 				b.walls[next] = true
 			case "collision":
 				if transition := next.sub(r.Position); slices.Contains(directions, transition) {
-					b.collisions[[2]point{r.Position, next}] = collisionBlock{a.TurnNo + 2, positions[next]}
+					b.collisions[[2]point{r.Position, next}] = collisionBlock{
+						until: a.TurnNo + 2, occupied: positions[next], enemy: enemies[next],
+					}
 				}
 			}
 		}
@@ -234,7 +240,12 @@ func (b *planner) plan(a arena) command {
 	team := turnPlan{
 		reserved: make(map[point]bool), goals: make(map[point]bool), unsafeEnd: make(map[point]bool),
 		loot: loot, traffic: make(map[point]int), plannedHits: make(map[string]int),
-		opening: make(map[point]bool),
+		opening: make(map[point]bool), blockedCells: make(map[point]bool),
+	}
+	for edge, block := range b.collisions {
+		if block.enemy {
+			team.blockedCells[edge[1]] = true
+		}
 	}
 	fixedDanger := make(map[point]bool)
 	for p, turn := range b.trapRearms {
@@ -422,6 +433,7 @@ const plannedRoundTurns = 900 // Nominal length in the rules. Turn numbers start
 type turnPlan struct {
 	reserved, goals, unsafeEnd map[point]bool
 	opening                    map[point]bool
+	blockedCells               map[point]bool
 	loot, traffic              map[point]int
 	plannedHits                map[string]int
 	forecast                   routeForecast
@@ -482,7 +494,7 @@ func (b *planner) chooseAction(a arena, m mouse, team turnPlan, threats dashThre
 				continue
 			}
 			if improved && steps <= m.Speed {
-				if _, blocked := b.collisions[[2]point{p, q}]; blocked {
+				if _, blocked := b.collisions[[2]point{p, q}]; blocked || team.blockedCells[q] {
 					continue
 				}
 			}
