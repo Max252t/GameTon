@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -44,15 +47,35 @@ func (q consoleQueue) drain(w io.Writer) {
 }
 
 type client struct {
-	http  *http.Client
-	token string
-	next  time.Time
+	http    *http.Client
+	token   string
+	next    time.Time
+	started time.Time
 }
 
 func (c *client) request(method, path string, body []byte, out any) (int, error) {
+	return c.requestBefore(time.Time{}, method, path, body, out)
+}
+
+var errTurnTooLate = errors.New("turn deadline passed before submission")
+
+func (c *client) requestBefore(deadline time.Time, method, path string, body []byte, out any) (int, error) {
+	if !deadline.IsZero() && !maxTime(time.Now(), c.next).Before(deadline) {
+		return 0, errTurnTooLate
+	}
 	time.Sleep(time.Until(c.next))
-	c.next = time.Now().Add(340 * time.Millisecond)
-	req, err := http.NewRequest(method, server+path, bytes.NewReader(body))
+	ctx := context.Background()
+	if !deadline.IsZero() {
+		if !time.Now().Before(deadline) {
+			return 0, errTurnTooLate
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	c.started = time.Now()
+	c.next = c.started.Add(340 * time.Millisecond)
+	req, err := http.NewRequestWithContext(ctx, method, server+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
@@ -70,9 +93,16 @@ func (c *client) request(method, path string, body []byte, out any) (int, error)
 		if path == "/api/arena" && res.StatusCode == http.StatusBadRequest && bytes.Contains(msg, []byte(errNoActiveGame.Error())) {
 			return res.StatusCode, errNoActiveGame
 		}
-		return res.StatusCode, fmt.Errorf("%s %s: %s", path, res.Status, msg)
+		return res.StatusCode, fmt.Errorf("%s %s", path, res.Status)
 	}
 	return res.StatusCode, json.NewDecoder(res.Body).Decode(out)
+}
+
+func maxTime(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func logTurn(info *log.Logger, a arena, b *planner) {
@@ -133,22 +163,124 @@ func loadTeamToken() (string, error) {
 	return teamToken(os.Getenv("DATSESCAPE_TOKEN"))
 }
 
+func gameHTTPClient(connectIP string) (*http.Client, error) {
+	c := &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	if connectIP == "" {
+		return c, nil
+	}
+	ip := net.ParseIP(connectIP)
+	if ip == nil {
+		return nil, errors.New("GAMETON_CONNECT_IP должен содержать IP-адрес")
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	dial := transport.DialContext
+	origin := net.JoinHostPort(strings.TrimPrefix(server, "https://"), "443")
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == origin {
+			// Override only the socket address. The URL still supplies the TLS hostname.
+			addr = net.JoinHostPort(ip.String(), "443")
+		}
+		return dial(ctx, network, addr)
+	}
+	c.Transport = transport
+	return c, nil
+}
+
 func main() {
+	check := flag.Bool("check", false, "Проверить подключение и токен без игровых команд")
+	strategyName := flag.String("strategy", string(deliveryStrategy), "Стратегия: baseline, direct, delivery")
+	tracePath := flag.String("trace", "", "Записать снимки и результаты ходов в JSONL")
+	replay := flag.String("replay", "", "Вычислить команды по JSONL без запросов к серверу")
+	summary := flag.String("summary", "", "Посчитать метрики записанной игры по раундам")
+	resume := flag.String("resume", "", "Восстановить карту и память опасностей из предыдущего JSONL")
+	flag.Parse()
+	strategy := strategyMode(*strategyName)
+	if !strategy.valid() {
+		log.Fatal("неизвестная стратегия")
+	}
+	if *replay != "" {
+		if err := replayTrace(*replay, strategy, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *summary != "" {
+		if err := summarizeTrace(*summary, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	token, err := loadTeamToken()
 	if err != nil {
 		log.Fatal(err)
 	}
-	c := client{http: &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, token: token}
+	httpClient, err := gameHTTPClient(os.Getenv("GAMETON_CONNECT_IP"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	c := client{http: httpClient, token: token}
+	if *check {
+		var schedule roundSchedule
+		if _, err := c.request("GET", "/api/rounds", nil, &schedule); err != nil {
+			log.Fatal(err)
+		}
+		active := 0
+		for _, round := range schedule.Rounds {
+			if round.Status == "active" {
+				active++
+			}
+		}
+		fmt.Printf("Сервер доступен, токен принят. Активных раундов: %d.\n", active)
+		return
+	}
 	lines := make(consoleQueue, 128)
 	go lines.drain(os.Stderr)
 	info := log.New(lines, "", log.LstdFlags)
-	info.Printf("Подключаемся к %s", server)
-	var b planner
+	info.Printf("Подключаемся к %s, стратегия %s", server, strategy)
+	var enc *json.Encoder
+	if *tracePath != "" {
+		file, err := os.OpenFile(*tracePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer file.Close()
+		enc = json.NewEncoder(file)
+	}
+	b := planner{strategy: strategy}
+	var clock roundClock
+	var previous arena
+	if *resume != "" {
+		previous, err = resumeTrace(*resume, &b)
+		if err != nil {
+			log.Fatal(err)
+		}
+		info.Printf("Восстановлено клеток: %d", len(b.floor))
+	}
+	var eventsSince time.Time
+	lastEventRound := ""
 	waitingForRound := false
+	conflicts := 0
 	for {
+		if !time.Now().Before(clock.refresh) {
+			var schedule roundSchedule
+			start := time.Now()
+			_, err := c.request("GET", "/api/rounds", nil, &schedule)
+			received := time.Now()
+			clock.update(schedule, received, received.Sub(start))
+			if err != nil {
+				info.Print("Расписание недоступно, использую резервную оценку")
+			}
+		}
 		var a arena
 		status, err := c.request("GET", "/api/arena", nil, &a)
+		received := time.Now()
 		if errors.Is(err, errNoActiveGame) || (err == nil && a.RoundID == "") {
+			if clock.done {
+				info.Print("Все раунды завершены.")
+				return
+			}
 			if !waitingForRound {
 				info.Print("Перерыв между раундами. Жду начала игры.")
 			}
@@ -165,12 +297,32 @@ func main() {
 			continue
 		}
 		waitingForRound = false
-		received := time.Now()
-		deadline := received.Add(time.Duration(a.NextTurnIn * float64(time.Second)))
+		latency := max(15*time.Millisecond, min(160*time.Millisecond, received.Sub(c.started)/2))
+		boundary := received.Add(time.Duration(a.NextTurnIn * float64(time.Second))).Add(-latency)
 		if a.RoundID != b.round || a.TurnNo != b.lastTurn {
+			if a.RoundID != lastEventRound {
+				eventsSince = time.Time{}
+				lastEventRound = a.RoundID
+			}
+			a.TurnsRemaining = clock.observe(a, boundary)
+			planStart := time.Now()
+			b.deadline = boundary.Add(-latency - 12*time.Millisecond)
+			if budget := planStart.Add(220 * time.Millisecond); budget.Before(b.deadline) {
+				b.deadline = budget
+			}
 			cmd := b.plan(a)
+			entry := turnTrace{
+				Arena: a, Round: clock.name, Strategy: strategy, TurnsRemaining: b.timeLeft(a),
+				PlanMs: milliseconds(time.Since(planStart)), KnownExits: len(b.exits),
+				LoadedWithoutRoute: b.loadedWithoutRoute, Command: cmd, Intent: b.intents,
+				Submission: "no_mice",
+			}
+			if previous.RoundID != "" {
+				entry.Events = cargoTransitions(previous, a, b.exits)
+			}
+			previous = a
 			logTurn(info, a, &b)
-			if len(cmd.Mice) > 0 && c.next.Before(deadline) && time.Now().Before(deadline) {
+			if len(cmd.Mice) > 0 {
 				body, err := json.Marshal(cmd)
 				if err != nil {
 					log.Fatal(err)
@@ -179,17 +331,31 @@ func main() {
 					Code   int
 					Errors []string
 				}
-				status, err = c.request("POST", "/api/move", body, &reply)
+				start := time.Now()
+				status, err = c.requestBefore(boundary, "POST", "/api/move", body, &reply)
+				entry.SubmitMs, entry.HTTP, entry.Code = milliseconds(time.Since(start)), status, reply.Code
 				if status == 401 || status == 403 {
 					log.Fatal(err)
 				}
 				if err != nil || reply.Code != 0 || len(reply.Errors) > 0 {
-					info.Printf("turn %d: %v code=%d errors=%v", a.TurnNo, err, reply.Code, reply.Errors)
-					b.lastPaths = nil
-					if len(reply.Errors) > 0 || status == http.StatusBadRequest {
-						continue
+					entry.Submission = "rejected"
+					if errors.Is(err, errTurnTooLate) {
+						entry.Submission = "missed_deadline"
+					} else if err != nil && status == 0 {
+						entry.Submission = "unconfirmed"
 					}
+					for _, message := range reply.Errors {
+						if strings.Contains(message, "command already submitted") {
+							entry.Submission = "conflict"
+							conflicts++
+							break
+						}
+					}
+					info.Printf("Ход %d: %s (%d, код %d)", a.TurnNo, entry.Submission, status, reply.Code)
+					b.lastPaths = nil
 				} else {
+					conflicts = 0
+					entry.Submission = "accepted"
 					dashes, turns := 0, 0
 					for _, act := range cmd.Mice {
 						if act.Target != "" {
@@ -203,12 +369,40 @@ func main() {
 				}
 			} else {
 				b.lastPaths = nil
-				elapsed := time.Since(received)
-				if len(cmd.Mice) > 0 {
-					info.Printf("Ход %d: времени на отправку не хватило, оставалось %.3f с, расчёт занял %v", a.TurnNo, a.NextTurnIn, elapsed)
+				if len(a.Mice) > 0 {
+					entry.Submission = "missed_deadline"
 				}
 			}
+			pollEvents := a.TurnNo%12 == 0
+			for _, move := range a.Moves {
+				if move.Reason == "trap" {
+					pollEvents = true
+					break
+				}
+			}
+			for _, event := range entry.Events {
+				if event.Kind == "evacuated" {
+					pollEvents = true
+					break
+				}
+			}
+			if pollEvents && (enc != nil || strategy == deliveryStrategy) &&
+				maxTime(time.Now(), c.next).Add(100*time.Millisecond).Before(boundary) {
+				var messages []serverMessage
+				if _, err := c.requestBefore(boundary, "GET", "/api/logs", nil, &messages); err == nil {
+					entry.ServerEvents, eventsSince = classifyServerEvents(&b, a, clock, messages, eventsSince)
+				}
+			}
+			if enc != nil {
+				if err := enc.Encode(entry); err != nil {
+					log.Fatal(err)
+				}
+			}
+			if conflicts >= 2 {
+				info.Print("Остановка после двух конфликтов команд")
+				return
+			}
 		}
-		time.Sleep(time.Until(deadline.Add(15 * time.Millisecond)))
+		time.Sleep(time.Until(boundary.Add(latency + 15*time.Millisecond)))
 	}
 }

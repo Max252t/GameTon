@@ -28,6 +28,11 @@ func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point,
 	})
 	pickups = pickups[:min(len(pickups), 10)]
 	free := 5 + 2*m.Equipment.Belt - m.Pocket.Coins
+	direct := best
+	maxStops := 3
+	if b.strategy == directStrategy {
+		maxStops = 1
+	}
 	forecast := team.forecast
 	type legStart struct {
 		cell  point
@@ -53,6 +58,9 @@ func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point,
 	}
 
 	for i, first := range pickups {
+		if b.outOfTime() {
+			break
+		}
 		path := route(parent, m.Position, first.cell)
 		prefix := min(len(path), m.Speed)
 		for prefix > 0 && (team.reserved[path[prefix-1]] || team.goals[path[prefix-1]] || b.exits[path[prefix-1]]) {
@@ -85,11 +93,12 @@ func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point,
 					turns: turns + eta.turns, remaining: eta.steps, total: steps + eta.steps,
 					risk: penalty[firstStop], pickups: stops, count: count,
 				}
-				if option.better(best, turnsLeft <= 4) {
+				if (b.strategy != deliveryStrategy || allowDeliveryDetour(m, direct, option, turnsLeft)) &&
+					option.better(best, turnsLeft <= 4) {
 					best = option
 				}
 			}
-			if coins >= free || count == len(stops) {
+			if coins >= free || count >= maxStops {
 				return
 			}
 			for j, next := range pickups {
