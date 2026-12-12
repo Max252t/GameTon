@@ -191,6 +191,49 @@ func TestDeliveryBeforeRoundEnds(t *testing.T) {
 	}
 }
 
+func TestCollectThreeStopsAndEvacuateBeforeRoundEnds(t *testing.T) {
+	m := mouse{ID: "collector", HP: 100, Speed: 8, Position: point{21, 0}}
+	a := testCorridor(33, 2, m)
+	a.Coins = []point{{19, 0}, {13, 0}, {9, 0}}
+	var b planner
+	for i, want := range []point{{19, 0}, {13, 0}, {9, 0}, {2, 0}} {
+		a.TurnNo = plannedRoundTurns - 4 + i
+		path := b.plan(a).Mice[0].Path
+		if len(path) == 0 || path[len(path)-1] != want {
+			t.Fatalf("turn %d: wanted stop %v, got %v", a.TurnNo, want, path)
+		}
+		a.Mice[0].Position = want
+		if i < 3 {
+			a.Mice[0].Pocket.Coins++
+			a.Coins = a.Coins[1:]
+		}
+	}
+}
+
+func TestChooseCoinBagOverSingleCoin(t *testing.T) {
+	m := mouse{ID: "collector", HP: 100, Speed: 8, Position: point{4, 0}}
+	a := testCorridor(17, 8, m)
+	a.TurnNo = plannedRoundTurns - 2
+	a.Coins = []point{{5, 0}}
+	a.Bags = []lootBag{{Position: point{3, 0}, Coins: 4}}
+	var b planner
+	path := b.plan(a).Mice[0].Path
+	if len(path) != 1 || path[0] != (point{3, 0}) {
+		t.Fatalf("should collect the four-coin bag to bank 60 points, got %v", path)
+	}
+}
+
+func TestCarrierFollowsKnownExitFromBeyondLocalRange(t *testing.T) {
+	m := mouse{ID: "collector", HP: 100, Speed: 8}
+	m.Pocket.Coins = 5
+	a := testCorridor(129, 100, m)
+	var b planner
+	path := b.plan(a).Mice[0].Path
+	if len(path) != 8 || path[7] != (point{8, 0}) || b.distanceToExits(nil)[m.Position] != 100 {
+		t.Fatalf("carrier did not take the known route to exit: %v", path)
+	}
+}
+
 func TestCarrierStopsOnExit(t *testing.T) {
 	m := mouse{ID: "one", Speed: 3, Position: point{0, 0}, HP: 100}
 	m.Pocket.Coins = 2

@@ -34,6 +34,11 @@ type moveResult struct {
 	Alive            bool
 }
 
+type lootBag struct {
+	Position point
+	Coins    int
+}
+
 type arena struct {
 	RoundID                                      string
 	TurnNo                                       int
@@ -41,7 +46,7 @@ type arena struct {
 	Size                                         point
 	Mice, Enemy                                  []mouse
 	Cells, Walls, EvacuationCells, Coins, Cheese []point
-	Bags                                         []struct{ Position point }
+	Bags                                         []lootBag
 	Traps                                        []struct {
 		Position point
 		Facing   string
@@ -75,11 +80,13 @@ type planner struct {
 	lastPaths           map[string][]point
 	lastStarts          map[string]point
 	trapRearms          map[point]int
-	coinSeen            map[point]int
+	coinSeen            map[point]observedCoins
 	floor, walls, exits map[point]bool
 	visits              map[point]int
 	forbidden           map[[2]point]bool
 }
+
+type observedCoins struct{ count, turn int }
 
 func (b *planner) plan(a arena) command {
 	if b.floor == nil || b.round != a.RoundID {
@@ -87,7 +94,7 @@ func (b *planner) plan(a arena) command {
 			round: a.RoundID, lastTurn: -1,
 			floor: make(map[point]bool), walls: make(map[point]bool), exits: make(map[point]bool),
 			visits: make(map[point]int), forbidden: make(map[[2]point]bool),
-			trapRearms: make(map[point]int), coinSeen: make(map[point]int),
+			trapRearms: make(map[point]int), coinSeen: make(map[point]observedCoins),
 		}
 	}
 	if b.lastTurn+1 == a.TurnNo {
@@ -136,12 +143,22 @@ func (b *planner) plan(a arena) command {
 		b.floor[p] = true
 	}
 	loot := map[point]int{}
+	visibleCoins := map[point]int{}
 	for _, p := range a.Coins {
 		b.floor[p] = true
-		b.coinSeen[p] = a.TurnNo
+		visibleCoins[p]++
 	}
-	for p, turn := range b.coinSeen {
-		if a.TurnNo-turn > coinMemoryTurns {
+	for _, bag := range a.Bags {
+		b.floor[bag.Position] = true
+		if bag.Coins > 0 {
+			visibleCoins[bag.Position] += bag.Coins
+		}
+	}
+	for p, count := range visibleCoins {
+		b.coinSeen[p] = observedCoins{count, a.TurnNo}
+	}
+	for p, seen := range b.coinSeen {
+		if a.TurnNo-seen.turn > coinMemoryTurns {
 			delete(b.coinSeen, p)
 			continue
 		}
@@ -175,6 +192,7 @@ func (b *planner) plan(a arena) command {
 		reserved[m.Position] = true
 		b.floor[m.Position] = true
 	}
+	exitDist := b.distanceToExits(danger)
 	for _, t := range a.Traps {
 		p := t.Position
 		d := heading[t.Facing]
@@ -195,11 +213,6 @@ func (b *planner) plan(a arena) command {
 	slices.SortStableFunc(order, func(x, y mouse) int {
 		return cmp.Compare(y.Pocket.Coins, x.Pocket.Coins)
 	})
-	maxSpeed := 0
-	for _, m := range order {
-		maxSpeed = max(maxSpeed, m.Speed)
-	}
-	exitDist := b.distanceToExits(danger, max(64, 2*maxSpeed))
 	plannedHits := make(map[string]int)
 	for _, m := range order {
 		act, goal := b.chooseAction(a, m, loot, reserved, goals, danger, exitDist, plannedHits)
@@ -222,7 +235,7 @@ func (b *planner) plan(a arena) command {
 }
 
 // Search backwards because entry into a spawn can be forbidden in just one direction.
-func (b *planner) distanceToExits(danger map[point]bool, limit int) map[point]int {
+func (b *planner) distanceToExits(danger map[point]bool) map[point]int {
 	dist := map[point]int{}
 	var queue []point
 	for p := range b.exits {
@@ -233,9 +246,6 @@ func (b *planner) distanceToExits(danger map[point]bool, limit int) map[point]in
 	}
 	for i := 0; i < len(queue); i++ {
 		p := queue[i]
-		if dist[p] >= limit {
-			continue
-		}
 		for _, d := range directions {
 			q := p.add(d)
 			if _, ok := dist[q]; ok || !b.floor[q] || b.walls[q] || danger[q] || b.forbidden[[2]point{q, p}] {
@@ -249,20 +259,22 @@ func (b *planner) distanceToExits(danger map[point]bool, limit int) map[point]in
 }
 
 type delivery struct {
-	stop                            point
+	stop, goal                      point
 	points, turns, remaining, total int
 }
 
 // Prefer points per turn. Break ties in favor of earlier delivery, then a short
 // route that makes as much progress as possible on the current move.
-func (d delivery) better(other delivery, finalTwoTurns bool) bool {
+func (d delivery) better(other delivery, endgame bool) bool {
 	if other.turns == 0 {
 		return true
 	}
-	if finalTwoTurns && d.points != other.points {
+	if endgame && d.points != other.points {
 		return d.points > other.points
 	}
-	if left, right := d.points*other.turns, other.points*d.turns; left != right {
+	// Clearing the squad and returning from spawn has a cost, so a modest
+	// detour for a fuller pocket can beat an immediate low-value evacuation.
+	if left, right := d.points*(other.turns+1), other.points*(d.turns+1); left != right {
 		return left > right
 	}
 	if d.turns != other.turns {
@@ -280,7 +292,7 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 	act := action{ID: m.ID}
 	rearms, trapped := b.trapRearms[m.Position]
 	needsHeal := m.HP <= 50 && m.Pocket.Cheese > 0 && !danger[m.Position] && !(trapped && rearms == a.TurnNo+1)
-	turnsLeft := plannedRoundTurns - a.TurnNo
+	turnsLeft := max(1, plannedRoundTurns-a.TurnNo)
 	localRange := max(64, 8*m.Speed)
 	parent := map[point]point{m.Position: m.Position}
 	dist := map[point]int{m.Position: 0}
@@ -288,11 +300,13 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 	best, score := m.Position, math.Inf(-1)
 	hasTarget := false
 	var bank delivery
+	var pickups []pickup
+	free := max(0, 5+2*m.Equipment.Belt-m.Pocket.Coins)
 	// Continue beyond the local range to get out of explored cul-de-sacs.
 	// Bound work on large open maps even when there is no reachable frontier.
 	for i := 0; i < len(queue) && i < 8192 && m.Speed > 0; i++ {
 		p := queue[i]
-		if dist[p] >= m.Speed && (needsHeal || bank.turns > 0) {
+		if dist[p] >= m.Speed && (needsHeal || free == 0 && bank.turns > 0) {
 			break
 		}
 		if dist[p] >= localRange && hasTarget {
@@ -300,7 +314,7 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 		}
 		for _, d := range directions {
 			q := p.add(d)
-			if _, ok := parent[q]; ok || q[0] < 0 || q[1] < 0 || q[0] >= a.Size[0] || q[1] >= a.Size[1] || b.walls[q] || danger[q] || b.forbidden[[2]point{p, q}] {
+			if _, ok := parent[q]; ok || q[0] < 0 || q[1] < 0 || q[0] >= a.Size[0] || q[1] >= a.Size[1] || b.walls[q] || b.forbidden[[2]point{p, q}] || danger[q] {
 				continue
 			}
 			steps := dist[p] + 1
@@ -313,28 +327,27 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 				continue
 			}
 
-			value := loot[q]
-			coins := m.Pocket.Coins
+			value, coins := loot[q], 0
 			if value == coinValue {
-				if coins < 5+2*m.Equipment.Belt {
-					coins++
-				} else {
-					value = 0
-				}
+				coins = min(free, b.coinSeen[q].count)
+				value = coinValue * min(coins, 4)
 			}
 			if value == cheeseValue && m.Pocket.Cheese >= 2+2*m.Equipment.Belt {
 				value = 0
 			}
-			if remaining, ok := exitDist[q]; ok && steps <= m.Speed {
-				turns := 1 + (remaining+m.Speed-1)/m.Speed
-				// Longer deliveries are estimates for carriers beyond the local horizon.
-				// Do not defer healing for a speculative future evacuation.
-				inTime := turnsLeft <= 0 || turns <= turnsLeft
-				if inTime && (!needsHeal || turns == 1) && (turns <= 2 || m.Pocket.Coins > 0) {
-					option := delivery{q, max(1, 15*coins), turns, remaining, steps + remaining}
-					if option.better(bank, turnsLeft > 0 && turnsLeft <= 2) {
+			remaining, canExit := exitDist[q]
+			if canExit && steps <= m.Speed && (m.Pocket.Coins > 0 || turnsLeft <= 2 && remaining == 0) {
+				turns := 1 + moveTurns(remaining, m.Speed)
+				if turns <= turnsLeft && (!needsHeal || turns == 1) {
+					option := delivery{q, q, max(1, 15*m.Pocket.Coins), turns, remaining, steps + remaining}
+					if option.better(bank, turnsLeft <= 4) {
 						bank = option
 					}
+				}
+			}
+			if canExit && coins > 0 && !b.exits[q] && steps <= 4*m.Speed && !needsHeal {
+				if time := moveTurns(steps, m.Speed) + moveTurns(remaining, m.Speed); time <= turnsLeft {
+					pickups = append(pickups, pickup{cell: q, coins: coins, steps: steps, exit: remaining})
 				}
 			}
 			if !b.floor[q] {
@@ -342,6 +355,9 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 			}
 			// A nearby empty cell is only a fallback. Backtrack to a real
 			// target even when it temporarily increases distance to the center.
+			if b.exits[q] && m.Pocket.Coins == 0 {
+				continue
+			}
 			target := value > 0 || b.exits[q]
 			if hasTarget && !target {
 				continue
@@ -355,6 +371,7 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 			}
 		}
 	}
+	bank = b.planPickups(m, pickups, parent, reserved, danger, turnsLeft, bank)
 	if !danger[m.Position] && !(trapped && rearms == a.TurnNo+1) {
 		if face := b.defensiveTurn(m, a.Enemy); face != "" {
 			if needsHeal {
@@ -365,14 +382,16 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 			return act, m.Position
 		}
 	}
-	if bank.turns != 1 && !needsHeal {
+	if bank.turns == 0 && loot[best] != coinValue && !needsHeal {
 		if dash, stop := b.chooseDash(m, a.Enemy, dist, reserved, plannedHits); dash.Target != "" {
 			dash.Path = append(route(parent, m.Position, stop), dash.Path...)
 			return dash, stop
 		}
 	}
+	goal := best
 	if bank.turns > 0 {
 		best = bank.stop
+		goal = bank.goal
 	} else if needsHeal {
 		act.Heal = 1
 		return act, m.Position
@@ -383,7 +402,7 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 		path = path[:len(path)-1]
 	}
 	act.Path = path
-	return act, best
+	return act, goal
 }
 
 func route(parent map[point]point, start, end point) []point {
