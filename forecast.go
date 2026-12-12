@@ -4,10 +4,6 @@ import "maps"
 
 const ballForecastTurns = 3
 
-type ballState struct {
-	cell, heading point
-}
-
 type routeForecast struct {
 	fixed, current map[point]bool
 	dangerByTurn   []map[point]bool
@@ -16,35 +12,14 @@ type routeForecast struct {
 }
 
 func (b *planner) forecastRoutes(a arena, fixed map[point]bool) routeForecast {
+	paths := b.ballPaths(a)
 	f := routeForecast{fixed: fixed, current: fixed, openExit: b.distanceToExits(fixed)}
-	if len(a.Traps) == 0 {
+	if len(paths) == 0 {
 		return f
 	}
-	balls := make([]ballState, 0, len(a.Traps))
-	for _, trap := range a.Traps {
-		balls = append(balls, ballState{trap.Position, heading[trap.Facing]})
-	}
-	blocked := func(p point) bool {
-		return p[0] < 0 || p[1] < 0 || p[0] >= a.Size[0] || p[1] >= a.Size[1] || b.walls[p]
-	}
-	for range ballForecastTurns {
+	for _, path := range paths {
 		danger := maps.Clone(fixed)
-		for i := range balls {
-			ball := &balls[i]
-			danger[ball.cell] = true
-			for range 6 {
-				next := ball.cell.add(ball.heading)
-				if blocked(next) {
-					ball.heading = point{-ball.heading[0], -ball.heading[1]}
-					next = ball.cell.add(ball.heading)
-					if blocked(next) {
-						break
-					}
-				}
-				ball.cell = next
-				danger[ball.cell] = true
-			}
-		}
+		maps.Copy(danger, path)
 		f.dangerByTurn = append(f.dangerByTurn, danger)
 		f.exitByTurn = append(f.exitByTurn, b.distanceToExits(danger))
 	}

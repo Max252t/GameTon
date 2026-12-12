@@ -14,7 +14,7 @@ func moveTurns(steps, speed int) int { return (steps + speed - 1) / speed }
 
 // Evaluate up to three collection stops. Coins are picked up only when a
 // mouse ends its move on the loot, so each leg has its own turn cost.
-func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point, reserved, goals map[point]bool, forecast routeForecast, turnsLeft int, best delivery) delivery {
+func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point, penalty map[point]int, team turnPlan, turnsLeft int, best delivery) delivery {
 	if len(pickups) == 0 {
 		return best
 	}
@@ -28,6 +28,7 @@ func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point,
 	})
 	pickups = pickups[:min(len(pickups), 10)]
 	free := 5 + 2*m.Equipment.Belt - m.Pocket.Coins
+	forecast := team.forecast
 	type legStart struct {
 		cell  point
 		phase int
@@ -54,7 +55,7 @@ func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point,
 	for i, first := range pickups {
 		path := route(parent, m.Position, first.cell)
 		prefix := min(len(path), m.Speed)
-		for prefix > 0 && (reserved[path[prefix-1]] || goals[path[prefix-1]] || b.exits[path[prefix-1]]) {
+		for prefix > 0 && (team.reserved[path[prefix-1]] || team.goals[path[prefix-1]] || b.exits[path[prefix-1]]) {
 			prefix--
 		}
 		if prefix == 0 {
@@ -82,7 +83,7 @@ func (b *planner) planPickups(m mouse, pickups []pickup, parent map[point]point,
 				option := delivery{
 					stop: firstStop, points: 15 * (m.Pocket.Coins + coins),
 					turns: turns + eta.turns, remaining: eta.steps, total: steps + eta.steps,
-					pickups: stops, count: count,
+					risk: penalty[firstStop], pickups: stops, count: count,
 				}
 				if option.better(best, turnsLeft <= 4) {
 					best = option

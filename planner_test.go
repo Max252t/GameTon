@@ -203,10 +203,7 @@ func TestCrossBallChokepointBeforeItCloses(t *testing.T) {
 	for y := 1; y < a.Size[1]; y++ {
 		a.Cells = append(a.Cells, point{7, y})
 	}
-	a.Traps = append(a.Traps, struct {
-		Position point
-		Facing   string
-	}{point{7, 7}, "up"})
+	a.Traps = []visibleTrap{{point{7, 7}, "up"}}
 
 	for _, tc := range []struct{ turnsLeft, want int }{{2, 8}, {3, 4}} {
 		a.TurnNo = plannedRoundTurns - tc.turnsLeft
@@ -227,10 +224,7 @@ func TestWaitForBallThenUseReopenedChokepoint(t *testing.T) {
 	for y := 1; y < a.Size[1]; y++ {
 		a.Cells = append(a.Cells, point{7, y})
 	}
-	a.Traps = append(a.Traps, struct {
-		Position point
-		Facing   string
-	}{point{7, 0}, "down"})
+	a.Traps = []visibleTrap{{point{7, 0}, "down"}}
 
 	var b planner
 	if path := b.plan(a).Mice[0].Path; len(path) != 0 {
