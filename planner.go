@@ -13,6 +13,9 @@ var heading = map[string]point{"up": {0, -1}, "right": {1, 0}, "down": {0, 1}, "
 
 func (p point) add(d point) point { return point{p[0] + d[0], p[1] + d[1]} }
 func (p point) sub(q point) point { return point{p[0] - q[0], p[1] - q[1]} }
+func (p point) inside(size point) bool {
+	return p[0] >= 0 && p[1] >= 0 && p[0] < size[0] && p[1] < size[1]
+}
 
 func (p point) centerDistance(size point) float64 {
 	return math.Hypot(float64(p[0]-size[0]/2), float64(p[1]-size[1]/2))
@@ -34,6 +37,11 @@ type moveResult struct {
 	Alive            bool
 }
 
+type visibleTrap struct {
+	Position point
+	Facing   string
+}
+
 type arena struct {
 	RoundID                                      string
 	TurnNo                                       int
@@ -42,11 +50,8 @@ type arena struct {
 	Mice, Enemy                                  []mouse
 	Cells, Walls, EvacuationCells, Coins, Cheese []point
 	Bags                                         []struct{ Position point }
-	Traps                                        []struct {
-		Position point
-		Facing   string
-	}
-	Moves []moveResult
+	Traps                                        []visibleTrap
+	Moves                                        []moveResult
 }
 type action struct {
 	ID     string  `json:"id"`
@@ -74,7 +79,10 @@ type planner struct {
 	lastTurn            int
 	lastPaths           map[string][]point
 	lastStarts          map[string]point
+	lastHP              map[string]int
 	trapRearms          map[point]int
+	balls               map[point]ballForecast
+	recentDanger        map[point]int
 	coinSeen            map[point]int
 	floor, walls, exits map[point]bool
 	visits              map[point]int
@@ -88,9 +96,11 @@ func (b *planner) plan(a arena) command {
 			floor: make(map[point]bool), walls: make(map[point]bool), exits: make(map[point]bool),
 			visits: make(map[point]int), forbidden: make(map[[2]point]bool),
 			trapRearms: make(map[point]int), coinSeen: make(map[point]int),
+			balls: make(map[point]ballForecast), recentDanger: make(map[point]int),
 		}
 	}
 	if b.lastTurn+1 == a.TurnNo {
+		b.rememberDanger(a)
 		for _, r := range a.Moves {
 			path, sent := b.lastPaths[r.MouseID]
 			if !sent {
@@ -117,9 +127,12 @@ func (b *planner) plan(a arena) command {
 				b.walls[next] = true
 			}
 		}
+	} else {
+		clear(b.balls)
 	}
 	b.lastPaths = map[string][]point{}
 	b.lastStarts = map[string]point{}
+	b.lastHP = map[string]int{}
 	b.lastTurn = a.TurnNo
 	for _, p := range a.Cells {
 		b.floor[p] = true
@@ -157,13 +170,13 @@ func (b *planner) plan(a arena) command {
 			loot[bag.Position] = bagValue
 		}
 	}
-	reserved, goals, danger := map[point]bool{}, map[point]bool{}, map[point]bool{}
+	reserved, danger, unsafeEnd := map[point]bool{}, map[point]bool{}, map[point]bool{}
 	for p, turn := range b.trapRearms {
 		if turn <= a.TurnNo {
 			danger[p] = true
 		} else if turn == a.TurnNo+1 {
 			// Safe to cross now, but a mouse ending here gets hit next turn.
-			reserved[p] = true
+			unsafeEnd[p] = true
 		}
 	}
 	for _, m := range a.Mice {
@@ -175,18 +188,15 @@ func (b *planner) plan(a arena) command {
 		reserved[m.Position] = true
 		b.floor[m.Position] = true
 	}
-	for _, t := range a.Traps {
-		p := t.Position
-		d := heading[t.Facing]
-		danger[p] = true
-		for range 6 {
-			next := p.add(d)
-			if b.walls[next] {
-				d = point{-d[0], -d[1]}
-				next = p.add(d)
-			}
-			p = next
-			danger[p] = true
+	b.forecastBalls(a, danger, unsafeEnd)
+	for p := range unsafeEnd {
+		if !b.exits[p] {
+			reserved[p] = true
+		}
+	}
+	for p, until := range b.recentDanger {
+		if until <= a.TurnNo {
+			delete(b.recentDanger, p)
 		}
 	}
 	c := command{a.RoundID, a.TurnNo, []action{}}
@@ -199,23 +209,31 @@ func (b *planner) plan(a arena) command {
 	for _, m := range order {
 		maxSpeed = max(maxSpeed, m.Speed)
 	}
-	exitDist := b.distanceToExits(danger, max(64, 2*maxSpeed))
-	plannedHits := make(map[string]int)
+	team := turnPlan{
+		reserved: reserved, danger: danger, unsafeEnd: unsafeEnd,
+		goals: make(map[point]bool), traffic: make(map[point]int),
+		exitDist:    b.distanceToExits(danger, max(64, 2*maxSpeed)),
+		plannedHits: make(map[string]int), loot: loot,
+	}
 	for _, m := range order {
-		act, goal := b.chooseAction(a, m, loot, reserved, goals, danger, exitDist, plannedHits)
+		act, goal := b.chooseAction(a, m, team)
 		walked := act.Path
 		if act.Target != "" {
 			// A dash ends one cell short of its final command coordinate.
 			walked = walked[:len(walked)-1]
 		}
 		if len(walked) != 0 {
+			for _, p := range walked {
+				team.traffic[p]++
+			}
 			reserved[walked[len(walked)-1]] = true
 			if !b.exits[goal] {
-				goals[goal] = true
+				team.goals[goal] = true
 			}
 		}
 		b.lastPaths[m.ID] = walked
 		b.lastStarts[m.ID] = m.Position
+		b.lastHP[m.ID] = m.HP
 		c.Mice = append(c.Mice, act)
 	}
 	return c
@@ -276,14 +294,22 @@ func (d delivery) better(other delivery, finalTwoTurns bool) bool {
 
 const plannedRoundTurns = 900 // Nominal length in the rules. Turn numbers start at zero.
 
-func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, goals, danger map[point]bool, exitDist map[point]int, plannedHits map[string]int) (action, point) {
+type turnPlan struct {
+	reserved, goals, danger, unsafeEnd map[point]bool
+	loot, exitDist, traffic            map[point]int
+	plannedHits                        map[string]int
+}
+
+func (b *planner) chooseAction(a arena, m mouse, team turnPlan) (action, point) {
 	act := action{ID: m.ID}
-	rearms, trapped := b.trapRearms[m.Position]
-	needsHeal := m.HP <= 50 && m.Pocket.Cheese > 0 && !danger[m.Position] && !(trapped && rearms == a.TurnNo+1)
+	canStay := !team.danger[m.Position] && !team.unsafeEnd[m.Position]
+	vulnerable := m.HP <= 50 || (m.HP <= 75 && m.Equipment.Cap == 0)
+	needsHeal := vulnerable && m.Pocket.Cheese > 0 && canStay
 	turnsLeft := plannedRoundTurns - a.TurnNo
 	localRange := max(64, 8*m.Speed)
 	parent := map[point]point{m.Position: m.Position}
 	dist := map[point]int{m.Position: 0}
+	penalty := make(map[point]int)
 	queue := []point{m.Position}
 	best, score := m.Position, math.Inf(-1)
 	hasTarget := false
@@ -300,20 +326,31 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 		}
 		for _, d := range directions {
 			q := p.add(d)
-			if _, ok := parent[q]; ok || q[0] < 0 || q[1] < 0 || q[0] >= a.Size[0] || q[1] >= a.Size[1] || b.walls[q] || danger[q] || b.forbidden[[2]point{p, q}] {
+			steps := dist[p] + 1
+			oldSteps, seen := dist[q]
+			if (seen && oldSteps < steps) || !q.inside(a.Size) || b.walls[q] || team.danger[q] || b.forbidden[[2]point{p, q}] {
 				continue
 			}
-			steps := dist[p] + 1
+			// Spread out without blocking single-file corridors. Among shortest
+			// paths prefer the lane with less traffic and fewer recent impacts.
+			cost := penalty[p] + 3*team.traffic[q]
+			if b.recentDanger[q] > a.TurnNo && m.Equipment.Cap == 0 {
+				cost += 18
+			}
+			if seen && penalty[q] <= cost {
+				continue
+			}
+			penalty[q] = cost
 			parent[q] = p
 			dist[q] = steps
-			if b.floor[q] {
+			if !seen && b.floor[q] {
 				queue = append(queue, q)
 			}
-			if reserved[q] || goals[q] {
+			if team.reserved[q] || team.goals[q] {
 				continue
 			}
 
-			value := loot[q]
+			value := team.loot[q]
 			coins := m.Pocket.Coins
 			if value == coinValue {
 				if coins < 5+2*m.Equipment.Belt {
@@ -325,7 +362,10 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 			if value == cheeseValue && m.Pocket.Cheese >= 2+2*m.Equipment.Belt {
 				value = 0
 			}
-			if remaining, ok := exitDist[q]; ok && steps <= m.Speed {
+			if value == cheeseValue && vulnerable && m.Pocket.Cheese == 0 {
+				value += 30
+			}
+			if remaining, ok := team.exitDist[q]; ok && steps <= m.Speed {
 				turns := 1 + (remaining+m.Speed-1)/m.Speed
 				// Longer deliveries are estimates for carriers beyond the local horizon.
 				// Do not defer healing for a speculative future evacuation.
@@ -348,14 +388,14 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 			}
 			// On the outer ring, running along the circumference can reduce
 			// Manhattan distance without actually moving inward.
-			rank := float64(value) - 0.5*float64(steps) - 2*q.centerDistance(a.Size) - 4*float64(b.visits[q])
+			rank := float64(value-cost) - 0.5*float64(steps) - 2*q.centerDistance(a.Size) - 4*float64(b.visits[q])
 			if (target && !hasTarget) || rank > score {
 				best, score = q, rank
 				hasTarget = target
 			}
 		}
 	}
-	if !danger[m.Position] && !(trapped && rearms == a.TurnNo+1) {
+	if canStay {
 		if face := b.defensiveTurn(m, a.Enemy); face != "" {
 			if needsHeal {
 				act.Heal = 1
@@ -366,7 +406,7 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 		}
 	}
 	if bank.turns != 1 && !needsHeal {
-		if dash, stop := b.chooseDash(m, a.Enemy, dist, reserved, plannedHits); dash.Target != "" {
+		if dash, stop := b.chooseDash(m, a.Enemy, dist, team); dash.Target != "" {
 			dash.Path = append(route(parent, m.Position, stop), dash.Path...)
 			return dash, stop
 		}
@@ -379,7 +419,7 @@ func (b *planner) chooseAction(a arena, m mouse, loot map[point]int, reserved, g
 	}
 	path := route(parent, m.Position, best)
 	path = path[:min(len(path), m.Speed)]
-	for len(path) > 0 && reserved[path[len(path)-1]] {
+	for len(path) > 0 && team.reserved[path[len(path)-1]] {
 		path = path[:len(path)-1]
 	}
 	act.Path = path

@@ -50,7 +50,7 @@ func (b *planner) defensiveTurn(m mouse, enemies []mouse) string {
 
 // dist contains routes through known corridors, with predicted hazards removed.
 // The final target coordinate is a marker, so only the preceding steps cost range.
-func (b *planner) chooseDash(m mouse, enemies []mouse, dist map[point]int, reserved map[point]bool, plannedHits map[string]int) (action, point) {
+func (b *planner) chooseDash(m mouse, enemies []mouse, dist map[point]int, team turnPlan) (action, point) {
 	d, ok := heading[m.Facing]
 	if !ok || m.DashCooldown != 0 {
 		return action{}, point{}
@@ -64,10 +64,13 @@ func (b *planner) chooseDash(m mouse, enemies []mouse, dist map[point]int, reser
 		}
 		stop := enemy.Position.sub(d)
 		steps, reachable := dist[stop]
-		if !reachable || !b.floor[stop] || (reserved[stop] && stop != m.Position) {
+		if !reachable || !b.floor[stop] || (team.reserved[stop] && stop != m.Position) {
 			continue
 		}
-		previous, alreadyHit := plannedHits[enemy.ID]
+		if stop == m.Position && (team.danger[stop] || team.unsafeEnd[stop]) {
+			continue
+		}
+		previous, alreadyHit := team.plannedHits[enemy.ID]
 		if previous >= enemy.HP {
 			continue
 		}
@@ -94,7 +97,7 @@ func (b *planner) chooseDash(m mouse, enemies []mouse, dist map[point]int, reser
 		}
 	}
 	if best.Target != "" {
-		plannedHits[best.Target] += bestDamage
+		team.plannedHits[best.Target] += bestDamage
 	}
 	return best, landing
 }
