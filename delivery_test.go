@@ -244,3 +244,27 @@ func TestScoutOpensHatchForCarrier(t *testing.T) {
 		t.Fatalf("carrier should cross the hatch during cooldown and evacuate: %+v", cmd)
 	}
 }
+
+func TestCarrierReplansAfterAcceptedMoveCollides(t *testing.T) {
+	carrier := mouse{ID: "carrier", Position: point{0, 1}, Speed: 8, HP: 100}
+	carrier.Pocket.Coins = 5
+	a := arena{RoundID: "collision", Size: point{6, 2}, Mice: []mouse{carrier},
+		Enemy: []mouse{{ID: "rival", Position: point{1, 1}, HP: 100}}, EvacuationCells: []point{{4, 1}}}
+	for x := 0; x < a.Size[0]; x++ {
+		a.Cells = append(a.Cells, point{x, 0}, point{x, 1})
+	}
+	b := planner{strategy: deliveryStrategy}
+	if path := b.plan(a).Mice[0].Path; len(path) != 4 || path[0] != (point{1, 1}) {
+		t.Fatal("the nominal rules allow crossing occupied cells", path)
+	}
+	a.TurnNo++
+	a.Moves = []moveResult{{MouseID: carrier.ID, Action: "move", Position: carrier.Position, Reason: "collision", Alive: true}}
+	if path := b.plan(a).Mice[0].Path; len(path) != 6 || path[0] != (point{0, 0}) || path[5] != (point{4, 1}) {
+		t.Fatal("expected to evacuate via the detour after collision", path)
+	}
+	a.TurnNo++
+	a.Moves, a.Enemy = nil, nil
+	if path := b.plan(a).Mice[0].Path; len(path) != 4 || path[0] != (point{1, 1}) {
+		t.Fatal("expected to reuse the corridor once clear", path)
+	}
+}

@@ -101,9 +101,15 @@ type planner struct {
 	visits              map[point]int
 	traversed           map[point]bool
 	forbidden           map[[2]point]bool
+	collisions          map[[2]point]collisionBlock
 }
 
 type observedCoins struct{ count, turn int }
+
+type collisionBlock struct {
+	until    int
+	occupied bool
+}
 
 func (b *planner) plan(a arena) command {
 	if b.floor == nil || b.round != a.RoundID {
@@ -115,7 +121,20 @@ func (b *planner) plan(a arena) command {
 			trapRearms: make(map[point]int), coinSeen: make(map[point]observedCoins),
 			hatches: make(map[point]bool),
 			balls:   make(map[point]ballForecast), recentDanger: make(map[point]int),
-			traversed: make(map[point]bool),
+			traversed:  make(map[point]bool),
+			collisions: make(map[[2]point]collisionBlock),
+		}
+	}
+	positions := make(map[point]bool, len(a.Mice)+len(a.Enemy))
+	for _, m := range a.Mice {
+		positions[m.Position] = true
+	}
+	for _, m := range a.Enemy {
+		positions[m.Position] = true
+	}
+	for edge, block := range b.collisions {
+		if block.occupied && !positions[edge[1]] || !block.occupied && block.until <= a.TurnNo {
+			delete(b.collisions, edge)
 		}
 	}
 	if b.lastTurn+1 == a.TurnNo {
@@ -152,6 +171,10 @@ func (b *planner) plan(a arena) command {
 				b.forbidden[[2]point{r.Position, next}] = true
 			case "wall", "border":
 				b.walls[next] = true
+			case "collision":
+				if transition := next.sub(r.Position); slices.Contains(directions, transition) {
+					b.collisions[[2]point{r.Position, next}] = collisionBlock{a.TurnNo + 2, positions[next]}
+				}
 			}
 		}
 	} else {
@@ -457,6 +480,11 @@ func (b *planner) chooseAction(a arena, m mouse, team turnPlan, threats dashThre
 			oldSteps, seen := dist[q]
 			if seen && oldSteps < steps || !q.inside(a.Size) || b.walls[q] || b.forbidden[[2]point{p, q}] {
 				continue
+			}
+			if improved && steps <= m.Speed {
+				if _, blocked := b.collisions[[2]point{p, q}]; blocked {
+					continue
+				}
 			}
 			if danger[q] {
 				if canOpenHatch && steps <= m.Speed && q != m.Position && b.hatches[q] &&
