@@ -98,6 +98,7 @@ type planner struct {
 	balls               map[point]ballForecast
 	recentDanger        map[point]int
 	coinSeen            map[point]observedCoins
+	cheeseSeen          map[point]int
 	floor, walls, exits map[point]bool
 	visits              map[point]int
 	traversed           map[point]bool
@@ -121,8 +122,9 @@ func (b *planner) plan(a arena) command {
 			floor: make(map[point]bool), walls: make(map[point]bool), exits: make(map[point]bool),
 			visits: make(map[point]int), forbidden: make(map[[2]point]bool),
 			trapRearms: make(map[point]int), coinSeen: make(map[point]observedCoins),
-			hatches: make(map[point]bool),
-			balls:   make(map[point]ballForecast), recentDanger: make(map[point]int),
+			cheeseSeen: make(map[point]int),
+			hatches:    make(map[point]bool),
+			balls:      make(map[point]ballForecast), recentDanger: make(map[point]int),
 			traversed:  make(map[point]bool),
 			collisions: make(map[[2]point]collisionBlock),
 		}
@@ -195,9 +197,11 @@ func (b *planner) plan(a arena) command {
 	for _, p := range a.Cells {
 		b.floor[p] = true
 		delete(b.coinSeen, p)
+		delete(b.cheeseSeen, p)
 	}
 	for _, m := range a.Mice {
 		delete(b.coinSeen, m.Position)
+		delete(b.cheeseSeen, m.Position)
 	}
 	for _, p := range a.Walls {
 		b.walls[p] = true
@@ -229,7 +233,16 @@ func (b *planner) plan(a arena) command {
 		loot[p] = coinValue
 	}
 	for _, p := range a.Cheese {
+		b.floor[p] = true
+		b.cheeseSeen[p] = a.TurnNo
 		if loot[p] == 0 {
+			loot[p] = cheeseValue
+		}
+	}
+	for p, turn := range b.cheeseSeen {
+		if a.TurnNo-turn > 30 {
+			delete(b.cheeseSeen, p)
+		} else if b.strategy == deliveryStrategy && loot[p] == 0 {
 			loot[p] = cheeseValue
 		}
 	}
@@ -589,12 +602,12 @@ func (b *planner) chooseAction(a arena, m mouse, team turnPlan, threats dashThre
 				class = 1
 			}
 			if improved && m.Pocket.Coins == 0 &&
-				(m.ID != team.scout || steps <= m.Speed) &&
+				(m.ID != team.scout || b.strategy == directStrategy && steps <= m.Speed) &&
 				(coins > 0 || team.loot[q] == bagValue && steps <= 2*m.Speed) {
 				class = 2
 			}
 			if improved && m.Pocket.Coins > 0 && m.HP <= 50 && m.Pocket.Cheese == 0 &&
-				team.loot[q] == cheeseValue && steps <= 2*m.Speed {
+				team.loot[q] == cheeseValue && steps <= 4*m.Speed {
 				class = 3
 			}
 			if class < bestClass {
@@ -630,7 +643,7 @@ func (b *planner) chooseAction(a arena, m mouse, team turnPlan, threats dashThre
 		return act, nil
 	}
 	if bank.turns == 0 && team.loot[best] != coinValue && !needsHeal &&
-		(!improved || m.Pocket.Coins == 0 && team.loot[best] != bagValue && team.loot[best] != cheeseValue) {
+		(!improved || m.Pocket.Coins == 0 && m.ID != team.scout && team.loot[best] != bagValue && team.loot[best] != cheeseValue) {
 		if dash, stop := b.chooseDash(m, a.Enemy, dist, team); dash.Target != "" {
 			dash.Path = append(route(parent, m.Position, stop), dash.Path...)
 			b.intents[m.ID] = mouseIntent{Kind: "dash", Target: &stop}

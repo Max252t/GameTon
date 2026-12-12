@@ -284,3 +284,22 @@ func TestFirstPointAllowsSafeEmptyExitWhileCarriersSearch(t *testing.T) {
 		t.Fatal("after first delivery, empty mice should keep collecting", path)
 	}
 }
+
+func TestFragileCarrierRemembersCheeseOutsideTeamView(t *testing.T) {
+	m := mouse{ID: "carrier", Position: point{65, 0}, Speed: 8, HP: 50}
+	m.Pocket.Coins = 4
+	a := arena{RoundID: "cheese", Size: point{257, 1}, Mice: []mouse{m}, Cheese: []point{{64, 0}}}
+	b := planner{strategy: deliveryStrategy}
+	b.plan(a)
+	a.TurnNo++
+	a.Cheese = nil
+	a.Cells = []point{{65, 0}, {66, 0}}
+	if path := b.plan(a).Mice[0].Path; !slices.Equal(path, []point{{64, 0}}) {
+		t.Fatal("wanted the last known cheese position", path)
+	}
+	a.TurnNo++
+	a.Cells = append(a.Cells, point{64, 0})
+	if path := b.plan(a).Mice[0].Path; slices.Contains(path, point{64, 0}) {
+		t.Fatal("returned to a visibly empty cheese cell", path)
+	}
+}
