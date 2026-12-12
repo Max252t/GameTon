@@ -16,15 +16,15 @@ func hitDamage(attacker, defender string) int {
 	return 30
 }
 
-// Walking happens after hits. A turn in place can change a fatal hit
-// into a frontal hit before the opponent's dash resolves.
-func (b *planner) defensiveTurn(m mouse, enemies []mouse) string {
-	if m.ImmunityTurns > 0 || m.Equipment.Armor > 0 || m.HP <= 20 || m.HP > 50 {
-		return ""
+type dashThreats []string
+
+func (b *planner) incomingDashes(m mouse, enemies []mouse, fixedDanger map[point]bool) dashThreats {
+	if m.ImmunityTurns > 0 {
+		return nil
 	}
-	opposite := map[string]string{"up": "down", "down": "up", "left": "right", "right": "left"}
+	var threats dashThreats
 	for _, enemy := range enemies {
-		if enemy.DashCooldown > 0 || hitDamage(enemy.Facing, m.Facing) < m.HP {
+		if enemy.DashCooldown > 0 || fixedDanger[enemy.Position] {
 			continue
 		}
 		d, ok := heading[enemy.Facing]
@@ -33,7 +33,7 @@ func (b *planner) defensiveTurn(m mouse, enemies []mouse) string {
 			continue
 		}
 		stop := m.Position.sub(d)
-		if !b.floor[stop] || b.walls[stop] {
+		if !b.floor[stop] || b.walls[stop] || fixedDanger[stop] {
 			continue
 		}
 		delta := stop.sub(enemy.Position)
@@ -41,11 +41,51 @@ func (b *planner) defensiveTurn(m mouse, enemies []mouse) string {
 		if enemy.Pocket.Cheese > 0 {
 			reach += 3
 		}
-		if max(delta[0], -delta[0])+max(delta[1], -delta[1]) <= reach {
-			return opposite[enemy.Facing]
+		if max(delta[0], -delta[0])+max(delta[1], -delta[1]) > reach {
+			continue
+		}
+		if _, reachable := b.knownDistancesFrom(enemy.Position, reach, fixedDanger)[stop]; reachable {
+			threats = append(threats, enemy.Facing)
 		}
 	}
-	return ""
+	return threats
+}
+
+func (t dashThreats) damage(m mouse, facing string) int {
+	total, weakest := 0, 50
+	for _, attacker := range t {
+		damage := hitDamage(attacker, facing)
+		total += damage
+		weakest = min(weakest, damage)
+	}
+	if len(t) != 0 && m.Equipment.Armor > 0 {
+		total -= weakest
+	}
+	return total
+}
+
+// Heal and turn resolve before hits, while ordinary movement and evacuation
+// resolve afterwards. Only give up a move if the defense prevents death.
+func (t dashThreats) defensiveAction(m mouse) action {
+	damage := t.damage(m, m.Facing)
+	if damage < m.HP {
+		return action{}
+	}
+	for cheese := 1; cheese <= m.Pocket.Cheese; cheese++ {
+		if min(100, m.HP+50*cheese) > damage {
+			return action{ID: m.ID, Heal: cheese}
+		}
+	}
+	bestFace, bestDamage := "", m.HP
+	for _, facing := range []string{"up", "right", "down", "left"} {
+		if damage := t.damage(m, facing); damage < bestDamage {
+			bestFace, bestDamage = facing, damage
+		}
+	}
+	if bestFace != "" {
+		return action{ID: m.ID, Facing: bestFace}
+	}
+	return action{}
 }
 
 // dist contains routes through known corridors, with predicted hazards removed.

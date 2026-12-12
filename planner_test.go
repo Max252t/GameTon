@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestExploreTowardUnseenExit(t *testing.T) {
 	m := mouse{ID: "scout", HP: 100, Speed: 8}
@@ -188,6 +191,131 @@ func TestDeliveryBeforeRoundEnds(t *testing.T) {
 		if len(path) == 0 || path[len(path)-1] != (point{tc.stop, 0}) {
 			t.Fatalf("turn %d: %v", tc.turn, path)
 		}
+	}
+}
+
+func TestCrossBallChokepointBeforeItCloses(t *testing.T) {
+	m := mouse{ID: "carrier", HP: 100, Speed: 8}
+	m.Pocket.Coins = 1
+	a := testCorridor(15, 9, m)
+	a.Size[1] = 8
+	a.Coins = []point{{4, 0}}
+	for y := 1; y < a.Size[1]; y++ {
+		a.Cells = append(a.Cells, point{7, y})
+	}
+	a.Traps = append(a.Traps, struct {
+		Position point
+		Facing   string
+	}{point{7, 7}, "up"})
+
+	for _, tc := range []struct{ turnsLeft, want int }{{2, 8}, {3, 4}} {
+		a.TurnNo = plannedRoundTurns - tc.turnsLeft
+		var b planner
+		path := b.plan(a).Mice[0].Path
+		if len(path) == 0 || path[len(path)-1] != (point{tc.want, 0}) {
+			t.Fatalf("%d turns left: want safe stop %d, got %v", tc.turnsLeft, tc.want, path)
+		}
+	}
+}
+
+func TestWaitForBallThenUseReopenedChokepoint(t *testing.T) {
+	m := mouse{ID: "carrier", Position: point{6, 0}, HP: 100, Speed: 8}
+	m.Pocket.Coins = 3
+	a := testCorridor(15, 8, m)
+	a.Size[1] = 9
+	a.TurnNo = plannedRoundTurns - 2
+	for y := 1; y < a.Size[1]; y++ {
+		a.Cells = append(a.Cells, point{7, y})
+	}
+	a.Traps = append(a.Traps, struct {
+		Position point
+		Facing   string
+	}{point{7, 0}, "down"})
+
+	var b planner
+	if path := b.plan(a).Mice[0].Path; len(path) != 0 {
+		t.Fatalf("hold in the safe cell until the passage opens, got %v", path)
+	}
+	a.TurnNo++
+	a.Traps[0].Position = point{7, 6}
+	path := b.plan(a).Mice[0].Path
+	if len(path) != 2 || path[1] != (point{8, 0}) {
+		t.Fatalf("take the passage after it opens, got %v", path)
+	}
+}
+
+func TestReserveSharedBagAtSecondStop(t *testing.T) {
+	first := mouse{ID: "loaded", HP: 100, Speed: 8}
+	first.Pocket.Coins = 2
+	second := mouse{ID: "empty", Position: point{20, 0}, HP: 100, Speed: 8}
+	a := testCorridor(23, 12, first, second)
+	a.EvacuationCells = append(a.EvacuationCells, point{11, 0})
+	a.Coins = []point{{4, 0}, {21, 0}}
+	// The first mouse plans 4 -> shared bag at 10 -> 12. Without reserving
+	// the second stop, the other mouse starts at 13 and cannot still detour
+	// to 21 and evacuate before the round ends.
+	a.Bags = []lootBag{{Position: point{10, 0}, Coins: 2}, {Position: point{13, 0}, Coins: 2}}
+	var b planner
+	banked := 0
+	for a.TurnNo = plannedRoundTurns - 3; a.TurnNo < plannedRoundTurns; a.TurnNo++ {
+		cmd := b.plan(a)
+		remaining := a.Mice[:0]
+		for _, m := range a.Mice {
+			for _, act := range cmd.Mice {
+				if act.ID == m.ID && len(act.Path) != 0 {
+					m.Position = act.Path[len(act.Path)-1]
+				}
+			}
+			a.Coins = slices.DeleteFunc(a.Coins, func(p point) bool {
+				if m.Position != p {
+					return false
+				}
+				m.Pocket.Coins++
+				return true
+			})
+			a.Bags = slices.DeleteFunc(a.Bags, func(bag lootBag) bool {
+				if m.Position != bag.Position {
+					return false
+				}
+				m.Pocket.Coins += bag.Coins
+				return true
+			})
+			if slices.Contains(a.EvacuationCells, m.Position) {
+				banked += m.Pocket.Coins
+			} else {
+				remaining = append(remaining, m)
+			}
+		}
+		a.Mice = remaining
+	}
+	if banked != 8 {
+		t.Fatalf("want 8 coins evacuated across both mice, got %d", banked)
+	}
+}
+
+func TestContestedExitPrioritizesRiskAtEqualCargo(t *testing.T) {
+	healthy := mouse{ID: "healthy", Position: point{7, 0}, HP: 100, Speed: 8}
+	wounded := mouse{ID: "wounded", Position: point{9, 0}, HP: 25, Speed: 8}
+	healthy.Pocket.Coins, wounded.Pocket.Coins = 3, 3
+	a := testCorridor(17, 8, healthy, wounded)
+	var b planner
+	for _, act := range b.plan(a).Mice {
+		exits := len(act.Path) != 0 && act.Path[len(act.Path)-1] == (point{8, 0})
+		if exits != (act.ID == "wounded") {
+			t.Fatalf("wounded carrier should take the only exit first: %+v", act)
+		}
+	}
+}
+
+func TestEqualCargoPrioritizesSmallerDeliverySlack(t *testing.T) {
+	near := mouse{ID: "near", Position: point{7, 0}, HP: 25, Speed: 3}
+	far := mouse{ID: "far", HP: 100, Speed: 3}
+	near.Pocket.Coins, far.Pocket.Coins = 3, 3
+	a := testCorridor(17, 8, near, far)
+	a.TurnNo = plannedRoundTurns - 3
+	var b planner
+	if first := b.plan(a).Mice[0]; first.ID != "far" {
+		t.Fatalf("prioritize the three-turn delivery with exactly three turns left: %+v", first)
 	}
 }
 

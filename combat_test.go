@@ -78,6 +78,27 @@ func TestProtectCarrierFromRearHit(t *testing.T) {
 	}
 }
 
+func TestDefendOnlyAgainstReachableLethalDashWhenExitIsOpen(t *testing.T) {
+	for _, behindWall := range []bool{false, true} {
+		m := mouse{ID: "carrier", Position: point{6, 0}, Facing: "right", HP: 50, Speed: 8}
+		m.Pocket.Coins = 4
+		a := testCorridor(17, 8, m)
+		a.Enemy = []mouse{{ID: "rival", Position: point{1, 0}, Facing: "right", HP: 100}}
+		if behindWall {
+			a.Walls = []point{{3, 0}}
+		}
+		var b planner
+		act := b.plan(a).Mice[0]
+		if behindWall {
+			if act.Facing != "" || len(act.Path) != 2 || act.Path[1] != (point{8, 0}) {
+				t.Fatalf("evacuate while the opponent is behind a wall: %+v", act)
+			}
+		} else if act.Facing != "left" || len(act.Path) != 0 {
+			t.Fatalf("walking would lose the carrier before they reach the exit: %+v", act)
+		}
+	}
+}
+
 func TestDashReservesLanding(t *testing.T) {
 	a := testCorridor(81, 40, mouse{ID: "a", Speed: 8, HP: 100, Facing: "right"}, mouse{ID: "b", Speed: 8, HP: 100, Facing: "right", Position: point{1, 0}})
 	a.Enemy = []mouse{{ID: "target", Position: point{5, 0}, Facing: "right", HP: 100, SeenBy: []string{"a", "b"}}}
